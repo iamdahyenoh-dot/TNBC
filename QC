@@ -1,0 +1,250 @@
+#Sample distribution
+library(tidyverse)
+
+# =========================
+# 1) 파일 읽기
+# =========================
+expr <- read.csv("/Users/dahye/Desktop/R/gene_fpkm_group.csv",
+                 stringsAsFactors = FALSE,
+                 check.names = FALSE)
+colnames(expr) <- trimws(colnames(expr))
+
+# 샘플 컬럼(C1~H4) 자동 탐색 (C1, C_1, C-1, C.1 다 허용)
+sample_cols <- grep("^[CNLH][._-]?[1-4]$", colnames(expr), value = TRUE)
+if (length(sample_cols) == 0) stop("샘플 컬럼(C/N/L/H 1~4)을 못 찾았어요. colnames(expr)를 확인해 주세요.")
+
+# =========================
+# ✅ 1.1) 특정 샘플 제외 (C2, N3, L3, H2)
+# =========================
+exclude_samples <- c("C2","N3","L3","H2")
+
+# sample_cols의 표기(C2 / C_2 / C-2 / C.2 등)를 ID로 통일해서 제외
+sample_id <- gsub("[._-]", "", sample_cols)  # "C_2" -> "C2"
+sample_cols <- sample_cols[!(sample_id %in% exclude_samples)]
+
+if (length(sample_cols) < 2) stop("제외 후 남은 샘플이 너무 적어요. exclude_samples 확인!")
+
+# 순서: C1-4, N1-4, L1-4, H1-4 (남은 것만)
+grp_chr <- sub("^([CNLH]).*$", "\\1", sample_cols)
+num <- as.integer(sub("^.*?([1-4])$", "\\1", sample_cols))
+sample_cols <- sample_cols[order(match(grp_chr, c("C","N","L","H")), num)]
+
+# =========================
+# 2) protein_coding만 남기기
+# =========================
+if ("gene_biotype" %in% colnames(expr)) {
+  expr_pc <- expr %>% filter(gene_biotype == "protein_coding")
+} else {
+  anno <- read.csv("annotation.csv",
+                   stringsAsFactors = FALSE,
+                   check.names = FALSE)
+  pc_ids <- unique(anno$gene_id[anno$gene_biotype == "protein_coding"])
+  expr_pc <- expr %>% filter(gene_id %in% pc_ids)
+}
+
+# =========================
+# 3) long format + log2(FPKM+1) + 라벨 만들기
+# =========================
+long <- expr_pc %>%
+  select(gene_id, all_of(sample_cols)) %>%
+  pivot_longer(cols = all_of(sample_cols),
+               names_to = "sample",
+               values_to = "FPKM") %>%
+  mutate(
+    FPKM = as.numeric(gsub(",", "", FPKM)),
+    logFPKM = log2(FPKM + 1),
+    
+    # sample을 ID로 통일 (C2, C_2, C-2, C.2 모두 "C2"로)
+    sample_id = gsub("[._-]", "", sample),
+    
+    group = case_when(
+      str_starts(sample_id, "C") ~ "Control",
+      str_starts(sample_id, "N") ~ "NGC",
+      str_starts(sample_id, "L") ~ "LGC",
+      str_starts(sample_id, "H") ~ "HGC",
+      TRUE ~ NA_character_
+    ),
+    group = factor(group, levels = c("Control", "NGC", "LGC", "HGC")),
+    rep = as.integer(str_extract(sample_id, "[1-4]")),
+    sample_label = paste(group, rep)
+  ) %>%
+  filter(!is.na(group)) %>%
+  # ✅ 안전장치: long에서도 한번 더 제외
+  filter(!(sample_id %in% exclude_samples))
+
+# x축 순서 고정 (제외된 샘플은 자동으로 빠짐)
+all_levels <- c(paste("Control", 1:4),
+                paste("NGC", 1:4),
+                paste("LGC", 1:4),
+                paste("HGC", 1:4))
+
+keep_levels <- all_levels[!(gsub(" ", "", all_levels) %in% c("Control2","NGC3","LGC3","HGC2"))]
+long$sample_label <- factor(long$sample_label, levels = keep_levels)
+
+# =========================
+# 4) Plot (PCA와 같은 스타일로 고정)
+# =========================
+cols <- c(
+  Control = "#9E9E9E",
+  NGC     = "#4D4D4D",
+  LGC     = "#4C78A8",
+  HGC     = "#E45756"
+)
+
+p_box <- ggplot(long, aes(x = sample_label, y = logFPKM, fill = group)) +
+  geom_boxplot(width = 0.62, outlier.size = 0.35, outlier.alpha = 0.35) +
+  scale_fill_manual(values = cols, breaks = names(cols)) +
+  labs(title = "Sample distributions (log2(FPKM+1))",
+       x = NULL, y = "log2(FPKM + 1)") +
+  theme_minimal(base_size = 15) +
+  theme(
+    panel.grid.minor = element_blank(),
+    panel.grid.major = element_line(linewidth = 0.25),
+    panel.border = element_rect(color = "black", fill = NA, linewidth = 0.9),
+    plot.title = element_text(face = "bold", hjust = 0.5),
+    legend.title = element_blank(),
+    legend.text = element_text(size = 10),
+    axis.title = element_text(face = "bold"),
+    axis.text.x = element_text(size = 9, angle = 45, hjust = 1, vjust = 1),
+    plot.margin = margin(10, 18, 10, 10)
+  ) +
+  coord_cartesian(clip = "on")
+
+print(p_box)
+
+ggsave("Boxplot_logFPKM_exclude_C2_N3_L3_H2.png",
+       p_box, width = 10.5, height = 5.8, dpi = 450, bg = "white")
+
+#PCA analysis
+# =========================
+# 0) 패키지
+# =========================
+if (!requireNamespace("ggrepel", quietly = TRUE)) install.packages("ggrepel")
+library(tidyverse)
+library(ggrepel)
+
+# =========================
+# 1) 파일 읽기
+# =========================
+expr <- read.csv("/Users/dahye/Desktop/R/gene_fpkm_group.csv",
+                 stringsAsFactors = FALSE,
+                 check.names = FALSE)
+colnames(expr) <- trimws(colnames(expr))
+
+sample_cols <- grep("^[CNLH][._-]?[1-4]$", colnames(expr), value = TRUE)
+if (length(sample_cols) == 0) stop("샘플 컬럼(C/N/L/H 1~4)을 못 찾았어요. colnames(expr)를 확인해 주세요.")
+
+# =========================
+# 1.1) ✅ 특정 샘플 제외
+# =========================
+exclude_samples <- c("C2","N3","L3","H2")
+
+# sample_cols에서 제외 (표기형이 "C2" 또는 "C_2" / "C-2" / "C.2" 등이어도 제거)
+sample_id <- gsub("[._-]", "", sample_cols)  # C_2 -> C2
+sample_cols <- sample_cols[!(sample_id %in% exclude_samples)]
+
+# 남은 샘플이 너무 적으면 중단
+if (length(sample_cols) < 2) stop("제외 후 남은 샘플이 너무 적어요. exclude_samples 확인!")
+
+# 정렬
+grp_chr <- sub("^([CNLH]).*$", "\\1", sample_cols)
+num <- as.integer(sub("^.*?([1-4])$", "\\1", sample_cols))
+sample_cols <- sample_cols[order(match(grp_chr, c("C","N","L","H")), num)]
+
+# =========================
+# 2) protein_coding만 남기기
+# =========================
+if ("gene_biotype" %in% colnames(expr)) {
+  expr_pc <- expr %>% filter(gene_biotype == "protein_coding")
+} else {
+  anno <- read.csv("annotation.csv",
+                   stringsAsFactors = FALSE,
+                   check.names = FALSE)
+  pc_ids <- unique(anno$gene_id[anno$gene_biotype == "protein_coding"])
+  expr_pc <- expr %>% filter(gene_id %in% pc_ids)
+}
+
+# =========================
+# 3) mat_log + PCA
+# =========================
+mat <- expr_pc %>%
+  select(all_of(sample_cols)) %>%
+  mutate(across(everything(), ~ as.numeric(gsub(",", "", .)))) %>%
+  as.matrix()
+
+mat_log <- log2(mat + 1)
+
+keep <- apply(mat_log, 1, var, na.rm = TRUE) > 0
+mat_log2 <- mat_log[keep, , drop = FALSE]
+
+pca <- prcomp(t(mat_log2), center = TRUE, scale. = TRUE)
+
+pca_df <- as.data.frame(pca$x) %>%
+  rownames_to_column("sample") %>%
+  mutate(
+    # "C2" / "C_2" 같은 컬럼명이라도 group 인식되도록 앞 글자만 사용
+    sample_id = gsub("[._-]", "", sample),
+    group = case_when(
+      str_starts(sample_id, "C") ~ "Control",
+      str_starts(sample_id, "N") ~ "NGC",
+      str_starts(sample_id, "L") ~ "LGC",
+      str_starts(sample_id, "H") ~ "HGC",
+      TRUE ~ NA_character_
+    ),
+    group = factor(group, levels = c("Control", "NGC", "LGC", "HGC"))
+  )
+
+var_exp <- (pca$sdev^2) / sum(pca$sdev^2)
+pc1_lab <- paste0("PC1 (", round(var_exp[1] * 100, 1), "%)")
+pc2_lab <- paste0("PC2 (", round(var_exp[2] * 100, 1), "%)")
+
+# =========================
+# 4) Plot 설정
+# =========================
+cols <- c(
+  Control = "#9E9E9E",
+  NGC     = "#4D4D4D",
+  LGC     = "#4C78A8",
+  HGC     = "#E45756"
+)
+
+p_pca <- ggplot(pca_df, aes(PC1, PC2, color = group)) +
+  stat_ellipse(aes(fill = group),
+               type = "norm", level = 0.68,
+               geom = "polygon", alpha = 0.12, linewidth = 0.4, show.legend = FALSE) +
+  stat_ellipse(type = "norm", level = 0.68, linewidth = 0.9, show.legend = FALSE) +
+  geom_point(shape = 21, aes(fill = group),
+             size = 3.6, stroke = 0.8, color = "white", alpha = 0.95) +
+  ggrepel::geom_text_repel(
+    aes(label = sample_id),   # ✅ 라벨은 C2 같은 ID로 표시
+    size = 3.6,
+    seed = 1,
+    max.overlaps = Inf,
+    box.padding = 0.45,
+    point.padding = 0.30,
+    force = 2,
+    min.segment.length = 0,
+    segment.alpha = 0.35,
+    segment.size = 0.3
+  ) +
+  scale_color_manual(values = cols, breaks = names(cols)) +
+  scale_fill_manual(values = cols, breaks = names(cols)) +
+  labs(title = "PCA (log2(FPKM+1))", x = pc1_lab, y = pc2_lab) +
+  theme_minimal(base_size = 15) +
+  theme(
+    panel.grid.minor = element_blank(),
+    panel.grid.major = element_line(linewidth = 0.25),
+    panel.border = element_rect(color = "black", fill = NA, linewidth = 0.9),
+    plot.title = element_text(face = "bold", hjust = 0.5),
+    legend.title = element_blank(),
+    legend.text = element_text(size = 10),
+    axis.title = element_text(face = "bold"),
+    plot.margin = margin(10, 18, 10, 10)
+  ) +
+  coord_cartesian(clip = "on")
+
+print(p_pca)
+
+ggsave("PCA_logFPKM_exclude_C2_N3_L3_H2.png",
+       p_pca, width = 8.2, height = 6.2, dpi = 450, bg = "white")
+
